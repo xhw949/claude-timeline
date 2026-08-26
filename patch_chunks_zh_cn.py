@@ -507,7 +507,7 @@ svg text, svg tspan {{
 def session_delete_inject_script() -> str:
     body = r'''
 ;(()=>{
-  const VERSION = "46";
+  const VERSION = "47";
   try {
   if (globalThis.__CLAUDE_ZH_CN_SESSION_DELETE_PATCH_VERSION__ === VERSION) return;
   globalThis.__CLAUDE_ZH_CN_SESSION_DELETE_PATCH__ = true;
@@ -848,7 +848,8 @@ def session_delete_inject_script() -> str:
       #${TIMELINE_ID} {
         position: fixed;
         right: 0;
-        top: 86px;
+        top: 50%;
+        transform: translateY(-50%);
         z-index: 2147482000;
         width: 28px;
         max-height: min(520px, calc(100vh - 160px));
@@ -925,6 +926,16 @@ def session_delete_inject_script() -> str:
         max-width: var(--claude-zh-cn-centered-width, 980px) !important;
         margin-left: auto !important;
         margin-right: auto !important;
+      }
+      .${CENTERED_CLASS} [class*="max-w-"],
+      .${CENTERED_CLASS} .font-claude-response {
+        max-width: var(--claude-zh-cn-centered-width, 980px) !important;
+      }
+      .${CENTERED_CLASS} .epitaxy-transcript-width,
+      .${CENTERED_CLASS} .epitaxy-composer-width,
+      .${CENTERED_CLASS} .epitaxy-default-view-width,
+      .${CENTERED_CLASS} .epitaxy-hub-composer-width {
+        --max-content-width: var(--claude-zh-cn-centered-width, 980px) !important;
       }
       #${CENTERED_TOGGLE_ID} {
         position: fixed;
@@ -2745,7 +2756,7 @@ def session_delete_inject_script() -> str:
     const raw = localStorage.getItem(CENTERED_WIDTH_KEY) || "980";
     const value = Number(String(raw).replace(/[^\d.]/g, ""));
     if (!Number.isFinite(value)) return 980;
-    return Math.max(640, Math.min(1600, Math.round(value)));
+    return Math.max(640, Math.min(4000, Math.round(value)));
   }
 
   function isThirdPartyProviderSettingsPage() {
@@ -2801,7 +2812,7 @@ def session_delete_inject_script() -> str:
     dialog.className = "claude-zh-cn-centered-width-dialog";
     dialog.innerHTML = `
       <label>自定义居中宽度</label>
-      <input type="number" min="640" max="1600" step="20" value="${centeredLayoutWidth()}" aria-label="居中宽度">
+      <input type="number" min="640" max="4000" step="20" value="${centeredLayoutWidth()}" aria-label="居中宽度">
       <div class="claude-zh-cn-centered-width-dialog-actions">
         <button type="button" data-centered-cancel>取消</button>
         <button type="button" data-centered-save>保存</button>
@@ -2814,7 +2825,7 @@ def session_delete_inject_script() -> str:
     const save = () => {
       const input = dialog.querySelector("input");
       const next = Number(String(input?.value || "").replace(/[^\d.]/g, ""));
-      if (Number.isFinite(next)) localStorage.setItem(CENTERED_WIDTH_KEY, String(Math.max(640, Math.min(1600, Math.round(next)))));
+      if (Number.isFinite(next)) localStorage.setItem(CENTERED_WIDTH_KEY, String(Math.max(640, Math.min(4000, Math.round(next)))));
       localStorage.setItem("claude-zh-cn-centered-layout", "1");
       applyCenteredLayout(true);
       close();
@@ -2830,6 +2841,53 @@ def session_delete_inject_script() -> str:
     }, true);
     document.body.appendChild(dialog);
     dialog.querySelector("input")?.focus();
+  }
+
+  const LAYOUT_DEBUG_ID = "claude-zh-cn-layout-debug";
+
+  function dumpLayoutInfo() {
+    const anchors = [
+      ...document.querySelectorAll(".font-claude-response"),
+      ...document.querySelectorAll("form"),
+      ...document.querySelectorAll("main, [role='main']")
+    ];
+    const anchor = anchors.find((n) => n.isConnected && n.getBoundingClientRect().height > 80) || anchors[0];
+    const lines = [];
+    lines.push(`viewport=${innerWidth}x${innerHeight} centered=${centeredLayoutEnabled()} width=${centeredLayoutWidth()} anchor=${anchor ? anchor.tagName + "." + String(anchor.className).split(" ").slice(0, 3).join(".") : "none"}`);
+    let node = anchor;
+    let depth = 0;
+    while (node && node !== document.documentElement && depth < 14) {
+      const cs = getComputedStyle(node);
+      const r = node.getBoundingClientRect();
+      const cls = String(node.className || "").split(/\s+/).filter((c) => /max-w|min-w|w-|grid|flex|container|mx-auto|px-|col/.test(c)).join(" ");
+      lines.push(`${node.tagName.toLowerCase()}${node.id ? "#" + node.id : ""}${cls ? " ." + cls : ""} | rectW=${Math.round(r.width)} maxW=${cs.maxWidth} w=${cs.width} mL=${cs.marginLeft} mR=${cs.marginRight}`);
+      node = node.parentElement;
+      depth++;
+    }
+    const text = lines.join("\n");
+    document.getElementById(LAYOUT_DEBUG_ID)?.remove();
+    const pre = document.createElement("pre");
+    pre.id = LAYOUT_DEBUG_ID;
+    pre.textContent = "点击复制:\n" + text;
+    pre.style.cssText = "position:fixed;left:12px;bottom:12px;z-index:2147483300;max-width:70vw;max-height:50vh;overflow:auto;background:#111827;color:#4ade80;font:11px/1.5 monospace;padding:10px;border-radius:8px;white-space:pre-wrap;cursor:copy";
+    pre.addEventListener("click", () => {
+      navigator.clipboard?.writeText?.(text).then(() => { pre.textContent = "已复制\n" + text; }, () => {});
+    });
+    document.body.appendChild(pre);
+  }
+
+  function ensureLayoutDebugButton() {
+    if (document.getElementById(LAYOUT_DEBUG_ID + "-btn")) return;
+    const b = document.createElement("button");
+    b.id = LAYOUT_DEBUG_ID + "-btn";
+    b.type = "button";
+    b.textContent = "诊断";
+    b.title = "输出居中布局诊断信息";
+    b.style.cssText = "position:fixed;right:0;bottom:28px;z-index:2147483100;border:1px solid var(--border-300,#ddd);border-radius:999px;padding:4px 8px;background:var(--bg-000,#fff);color:inherit;font:12px/16px system-ui,sans-serif;opacity:.5;transform:translateX(calc(100% - 12px));transition:transform .16s ease";
+    b.addEventListener("mouseenter", () => { b.style.transform = "translateX(0)"; b.style.opacity = "1"; });
+    b.addEventListener("mouseleave", () => { b.style.transform = "translateX(calc(100% - 12px))"; b.style.opacity = ".5"; });
+    b.addEventListener("click", (e) => { e.stopPropagation(); dumpLayoutInfo(); }, true);
+    document.body.appendChild(b);
   }
 
   function ensureCenteredLayoutToggle() {
@@ -3078,6 +3136,7 @@ def session_delete_inject_script() -> str:
     cleanupProviderToolbarActions();
     cleanupRejectedRows();
     ensureCenteredLayoutToggle();
+    ensureLayoutDebugButton();
     scheduleScan(STARTUP_SCAN_DELAY_MS);
     scheduleTimelineRender(STARTUP_TIMELINE_DELAY_MS);
     restoreScrollPosition();

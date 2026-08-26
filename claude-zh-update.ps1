@@ -8,7 +8,9 @@
 [CmdletBinding()]
 param(
   [switch]$NoRestart,
-  [switch]$Force
+  [switch]$Force,
+  [ValidateRange(0, 60)]
+  [int]$KeepOpenSeconds = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,9 +27,16 @@ function Step([string]$m) { Write-Host ''; Write-Host "==> $m" -ForegroundColor 
 function OK([string]$m)   { Write-Host "[OK] $m" -ForegroundColor Green }
 function Warn([string]$m) { Write-Host "[!] $m" -ForegroundColor Yellow }
 function Fail([string]$m) { Write-Host "[X] $m" -ForegroundColor Red }
-function Log([string]$m) {
-  New-Item -ItemType Directory -Path (Split-Path $LogFile) -Force | Out-Null
-  Add-Content -LiteralPath $LogFile -Value ("[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m) -Encoding UTF8
+function Get-DesktopClaudeProcesses {
+  $rootPrefix = ([IO.Path]::GetFullPath($ClaudeRoot)).TrimEnd('\') + '\'
+  @(Get-Process -Name claude -ErrorAction SilentlyContinue | Where-Object {
+    try {
+      $path = $_.Path
+      $path -and $path.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)
+    } catch {
+      $false
+    }
+  })
 }
 
 Write-Host ''
@@ -39,10 +48,10 @@ Step '前置检查'
 
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
       ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-  Fail '需要管理员权限。请右键 PowerShell -> 以管理员身份运行。'
-  exit 1
+  Warn '当前是用户目录安装，不需要管理员权限；继续执行。'
+} else {
+  OK '管理员权限'
 }
-OK '管理员权限'
 
 $python = Get-Command python -ErrorAction SilentlyContinue
 if (-not $python -or -not (& $python.Source --version 2>$null)) {
@@ -123,25 +132,25 @@ if (Test-Path $backupDir) {
 # ---------- 5. 优雅关闭 Claude ----------
 Step '关闭 Claude'
 
-$procs = @(Get-Process -Name claude -ErrorAction SilentlyContinue)
+$procs = @(Get-DesktopClaudeProcesses)
 if ($procs.Count -eq 0) {
-  OK 'Claude 未在运行'
+  OK 'Claude Desktop 未在运行'
 } else {
-  Say "  发现 $($procs.Count) 个进程，先请求正常退出..." 'DarkGray'
+  Say "  发现 $($procs.Count) 个 Claude Desktop 进程，先请求正常退出..." 'DarkGray'
   foreach ($p in $procs) { try { $null = $p.CloseMainWindow() } catch {} }
 
   $deadline = (Get-Date).AddSeconds(10)
   while ((Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds 400
-    if (-not (Get-Process -Name claude -ErrorAction SilentlyContinue)) { break }
+    if (-not (Get-DesktopClaudeProcesses)) { break }
   }
 
-  $left = @(Get-Process -Name claude -ErrorAction SilentlyContinue)
+  $left = @(Get-DesktopClaudeProcesses)
   if ($left.Count -gt 0) {
-    Warn "$($left.Count) 个进程未响应，强制结束"
+    Warn "$($left.Count) 个 Claude Desktop 进程未响应，强制结束"
     $left | Stop-Process -Force -ErrorAction SilentlyContinue
   }
-  OK 'Claude 已退出'
+  OK 'Claude Desktop 已退出'
 }
 
 # 轮询确认文件句柄真的释放了 —— 不是死等固定秒数。
@@ -205,9 +214,23 @@ if (Test-Path $zhJson) {
 } else { $issues += '缺少 zh-CN.json' }
 
 $assets = Join-Path $ionDist 'assets'
-$wlHit  = @(Get-ChildItem $assets -Recurse -File -Filter '*.js' -ErrorAction SilentlyContinue |
+$localeArrayPattern = '\[(?:"(?:\\.|[^"\\])*"(?:\s*,\s*)?)+\]'
+$wlHit = @(Get-ChildItem $assets -Recurse -File -Filter '*.js' -ErrorAction SilentlyContinue |
             Where-Object { $_.Length -lt 2MB } |
-            Where-Object { (Get-Content $_.FullName -Raw -ErrorAction SilentlyContinue) -match '"en-US","zh-CN"' })
+            Where-Object {
+              $text = [IO.File]::ReadAllText($_.FullName)
+              $found = $false
+              foreach ($match in [regex]::Matches($text, $localeArrayPattern)) {
+                try {
+                  $locales = @($match.Value | ConvertFrom-Json)
+                  if ($locales -contains 'en-US' -and $locales -contains 'zh-CN') {
+                    $found = $true
+                    break
+                  }
+                } catch {}
+              }
+              $found
+            })
 if ($wlHit.Count -gt 0) { OK "语言白名单已含 zh-CN ($($wlHit[0].Name))" }
 else { $issues += '语言白名单未包含 zh-CN' }
 
@@ -258,6 +281,11 @@ if (-not $NoRestart) {
   if (-not (Test-Path $exe)) { $exe = Join-Path $appDir 'claude.exe' }
   if (Test-Path $exe) { Start-Process $exe; OK '已启动' }
   else { Warn '找不到 claude.exe，请手动启动' }
+}
+
+if ($KeepOpenSeconds -gt 0) {
+  Write-Host "窗口将在 $KeepOpenSeconds 秒后关闭..." -ForegroundColor DarkGray
+  Start-Sleep -Seconds $KeepOpenSeconds
 }
 
 Write-Host ''
