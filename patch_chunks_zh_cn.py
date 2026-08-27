@@ -507,7 +507,7 @@ svg text, svg tspan {{
 def session_delete_inject_script() -> str:
     body = r'''
 ;(()=>{
-  const VERSION = "47";
+  const VERSION = "49";
   try {
   if (globalThis.__CLAUDE_ZH_CN_SESSION_DELETE_PATCH_VERSION__ === VERSION) return;
   globalThis.__CLAUDE_ZH_CN_SESSION_DELETE_PATCH__ = true;
@@ -642,6 +642,13 @@ def session_delete_inject_script() -> str:
   let visibleTextCacheSize = 0;
   let timelineSummaryCache = new WeakMap();
   let lastTimelineSignature = "";
+  // Virtual-scroll accumulator: the message list unmounts off-screen turns, so a
+  // plain querySelectorAll only ever sees the current viewport. Remember every
+  // question we have observed for this conversation, keyed by conversation uuid,
+  // and merge fresh DOM hits into it instead of rebuilding from scratch.
+  let timelineAccumRoute = "";
+  let timelineAccumEntries = [];
+  const TIMELINE_ACCUM_MAX = 400;
   let lastMutationSummary = { records: 0, inspectedRecords: 0, inspectedNodes: 0, skippedInjected: 0, capped: false };
   let providerSettingsCache = { key: "", at: 0, value: false };
   let providerCleanupRunning = false;
@@ -2556,6 +2563,166 @@ def session_delete_inject_script() -> str:
     return summary;
   }
 
+  // Stable identity for a turn that survives unmount/remount. The virtual list
+  // recycles DOM nodes, so node identity and generated ids are useless across
+  // scrolls; the question text is what actually stays put.
+  function timelineFingerprint(summary, rawText) {
+    const base = String(rawText || summary || "").replace(/\s+/g, " ").trim();
+    return base.slice(0, 180);
+  }
+
+  // Where a node sits in the scroll container, used to keep accumulated entries
+  // in conversation order even though we discover them out of order.
+  function timelineDocPosition(node) {
+    if (!node || !node.isConnected) return null;
+    try {
+      const rect = node.getBoundingClientRect();
+      const scroller = scrollContainerFor(node);
+      const scrollTop = scroller ? (scroller.scrollTop || 0) : (window.scrollY || 0);
+      const originTop = scroller && scroller !== document.scrollingElement
+        ? scroller.getBoundingClientRect().top
+        : 0;
+      return Math.round(rect.top - originTop + scrollTop);
+    } catch {
+      return null;
+    }
+  }
+
+  // Walk up from an actual message node to find the real scrolling ancestor.
+  // The virtual list's scroller is usually a nested div, not <main>, so the
+  // candidate-list approach in scrollContainer() can miss it.
+  function scrollContainerFor(node) {
+    for (let cur = node?.parentElement; cur && cur !== document.body; cur = cur.parentElement) {
+      const style = getComputedStyle?.(cur);
+      if (!style) continue;
+      const oy = style.overflowY;
+      if ((oy === "auto" || oy === "scroll") && cur.scrollHeight > cur.clientHeight + 8) return cur;
+    }
+    return scrollContainer();
+  }
+
+  // Merge the questions currently in the DOM into the per-conversation
+  // accumulator and return the full ordered list.
+  function timelineAccumulate(liveNodes) {
+    const route = currentConversationUuid() || location.pathname || "";
+    if (route !== timelineAccumRoute) {
+      timelineAccumRoute = route;
+      timelineAccumEntries = [];
+    }
+
+    const byPrint = new Map();
+    timelineAccumEntries.forEach((entry) => byPrint.set(entry.print, entry));
+
+    let sawPosition = false;
+    liveNodes.forEach((node) => {
+      const summary = timelineSummaryFor(node);
+      if (!summary) return;
+      const print = timelineFingerprint(summary, rowVisibleText(node));
+      if (!print) return;
+      const pos = timelineDocPosition(node);
+      if (pos !== null) sawPosition = true;
+      const existing = byPrint.get(print);
+      if (existing) {
+        // Refresh the live handle; the old node may have been recycled away.
+        existing.node = node;
+        existing.summary = summary;
+        if (pos !== null) existing.pos = pos;
+        existing.seenAt = Date.now();
+      } else {
+        const entry = { print, summary, node, pos, seenAt: Date.now(), seq: byPrint.size };
+        byPrint.set(print, entry);
+      }
+    });
+
+    let merged = [...byPrint.values()];
+    // Order by scroll offset when we have it; fall back to discovery order so a
+    // freshly-loaded conversation still reads top-to-bottom.
+    if (sawPosition) {
+      merged.sort((a, b) => {
+        const ap = a.pos, bp = b.pos;
+        if (ap === null || ap === undefined) return 1;
+        if (bp === null || bp === undefined) return -1;
+        return ap - bp;
+      });
+    }
+    if (merged.length > TIMELINE_ACCUM_MAX) merged = merged.slice(-TIMELINE_ACCUM_MAX);
+    timelineAccumEntries = merged;
+    return merged;
+  }
+
+  // Find a currently-mounted question node matching a remembered fingerprint.
+  function timelineFindByPrint(print) {
+    if (!print) return null;
+    for (const node of userQuestionNodes()) {
+      const summary = timelineSummaryFor(node);
+      if (!summary) continue;
+      if (timelineFingerprint(summary, rowVisibleText(node)) === print) return node;
+    }
+    return null;
+  }
+
+  // The target turn is outside the virtual list's rendered window, so no amount
+  // of DOM querying will find it. Walk the scroller in steps, letting the list
+  // mount rows as we go, until the fingerprint shows up.
+  function timelineScrollToPrint(print) {
+    if (!print) return;
+    const anchor = userQuestionNodes()[0] || mainRoot().querySelector("article, [data-testid*='message']");
+    const scroller = scrollContainerFor(anchor) || document.scrollingElement;
+    if (!scroller) return;
+
+    const known = timelineAccumEntries.find((entry) => entry.print === print);
+    // Seek toward the remembered offset first; it is usually close enough that
+    // the row mounts on the first hop.
+    if (known && typeof known.pos === "number") {
+      scroller.scrollTo?.({ top: Math.max(0, known.pos - scroller.clientHeight / 2), behavior: "auto" });
+    }
+
+    let hops = 0;
+    const maxHops = 40;
+    const step = Math.max(200, Math.round((scroller.clientHeight || 600) * 0.8));
+    let direction = -1; // search upward first: missing history is usually above
+
+    const tick = () => {
+      const hit = timelineFindByPrint(print);
+      if (hit) {
+        hit.scrollIntoView({ block: "center", behavior: "smooth" });
+        lastTimelineSignature = "";
+        lastTimelineRunAt = 0;
+        scheduleTimelineRender(0);
+        return;
+      }
+      if (hops++ >= maxHops) {
+        // Give up quietly and refresh what we do know.
+        lastTimelineSignature = "";
+        lastTimelineRunAt = 0;
+        scheduleTimelineRender(0);
+        return;
+      }
+      const atTop = scroller.scrollTop <= 2;
+      const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 2;
+      if (direction < 0 && atTop) direction = 1;
+      else if (direction > 0 && atBottom) direction = -1;
+      scroller.scrollTop = scroller.scrollTop + direction * step;
+      setTimeout(tick, 90);
+    };
+    setTimeout(tick, 60);
+  }
+
+  // Cheap scroll-time harvest: record newly mounted turns into the accumulator
+  // without paying for a full timeline rebuild. Re-renders only when the set
+  // actually grew.
+  let timelineHarvestTimer = 0;
+  function scheduleTimelineHarvest() {
+    if (timelineHarvestTimer) return;
+    timelineHarvestTimer = setTimeout(() => {
+      timelineHarvestTimer = 0;
+      if (!isConversationPage()) return;
+      const before = timelineAccumEntries.length;
+      timelineAccumulate(userQuestionNodes());
+      if (timelineAccumEntries.length !== before) scheduleTimelineRender(300);
+    }, 160);
+  }
+
   function ensureTimeline() {
     let timeline = document.getElementById(TIMELINE_ID);
     if (timeline) return timeline;
@@ -2569,15 +2736,18 @@ def session_delete_inject_script() -> str:
   function renderTimeline() {
     lastTimelineRunAt = performance?.now?.() || Date.now();
     const timeline = ensureTimeline();
-    const questions = userQuestionNodes().slice(0, 80);
+    // Accumulate across scrolls: the virtual list only keeps the visible turns
+    // mounted, so rebuilding purely from the DOM loses everything off-screen.
+    const entries = timelineAccumulate(userQuestionNodes());
     const items = [];
-    questions.forEach((node, index) => {
-      if (!node.id) node.id = `claude-zh-cn-user-question-${index + 1}`;
-      const summary = timelineSummaryFor(node);
-      if (!summary) return;
-      items.push({ node, index, summary });
+    entries.forEach((entry, index) => {
+      if (entry.node && entry.node.isConnected && !entry.node.id) {
+        entry.node.id = `claude-zh-cn-user-question-${index + 1}`;
+      }
+      if (!entry.summary) return;
+      items.push({ node: entry.node, index, summary: entry.summary, print: entry.print });
     });
-    const signature = items.map((item) => `${item.node.id}:${item.summary}`).join("|");
+    const signature = items.map((item) => `${item.print}:${item.summary}`).join("|");
     if (signature && signature === lastTimelineSignature && timeline.children.length === items.length) {
       globalThis.__CLAUDE_ZH_CN_CONVERSATION_TIMELINE_STATE__ = {
         version: VERSION,
@@ -2589,7 +2759,7 @@ def session_delete_inject_script() -> str:
     }
     lastTimelineSignature = signature;
     const buttons = [];
-    items.forEach(({ node, summary }) => {
+    items.forEach(({ node, summary, print }) => {
       const button = document.createElement("button");
       button.type = "button";
       const summaryNode = document.createElement("span");
@@ -2608,15 +2778,20 @@ def session_delete_inject_script() -> str:
           live.scrollIntoView({ block: "center", behavior: "smooth" });
           return;
         }
-        if (node.isConnected) {
+        if (node && node.isConnected) {
           node.scrollIntoView({ block: "center", behavior: "smooth" });
           return;
         }
-        // Both are detached: the conversation changed under us. Rebuild now instead
-        // of waiting out TIMELINE_MIN_INTERVAL_MS.
-        lastTimelineSignature = "";
-        lastTimelineRunAt = 0;
-        scheduleTimelineRender(0);
+        // Node was recycled by the virtual list. Re-resolve it by fingerprint
+        // against whatever is mounted right now.
+        const rematched = print ? timelineFindByPrint(print) : null;
+        if (rematched) {
+          rematched.scrollIntoView({ block: "center", behavior: "smooth" });
+          return;
+        }
+        // Still not mounted: it is outside the rendered window. Hunt for it by
+        // scrolling, then rebuild so the entry picks up a live handle again.
+        timelineScrollToPrint(print);
       }, true);
       buttons.push(button);
     });
@@ -2628,7 +2803,7 @@ def session_delete_inject_script() -> str:
     globalThis.__CLAUDE_ZH_CN_CONVERSATION_TIMELINE_STATE__ = {
       version: VERSION,
       count: timeline.children.length,
-      questionCount: questions.length,
+      questionCount: entries.length,
       messageCount: messageNodes().length,
       updatedAt: new Date().toISOString()
     };
@@ -3144,6 +3319,11 @@ def session_delete_inject_script() -> str:
     document.body?.addEventListener?.("pointerover", handleSidebarPointer, true);
     window.removeEventListener("scroll", scheduleRememberScrollPosition, true);
     window.addEventListener("scroll", scheduleRememberScrollPosition, true);
+    // Harvest turns as they mount during scrolling. renderTimeline is throttled
+    // to TIMELINE_MIN_INTERVAL_MS, which is long enough to scroll straight past
+    // history and never record it.
+    window.removeEventListener("scroll", scheduleTimelineHarvest, true);
+    window.addEventListener("scroll", scheduleTimelineHarvest, true);
     window.removeEventListener("beforeunload", rememberScrollPosition, true);
     window.addEventListener("beforeunload", rememberScrollPosition, true);
     window.__CLAUDE_ZH_CN_SESSION_DELETE_OBSERVER__?.disconnect?.();
