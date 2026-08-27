@@ -1,21 +1,17 @@
 ﻿<#
 .SYNOPSIS
-  Claude Desktop 商店版（WindowsApps）中文补丁一键部署引导
+  Claude Desktop 官方 Windows 版中文补丁一键部署引导
 .DESCRIPTION
-  本机是 Microsoft Store / Appx 渠道安装的 Claude Desktop，安装目录在
-  C:\Program Files\WindowsApps\Claude_*_x64__* 下，该目录 ACL 默认只给
-  Administrators 只读，完全控制权在 TrustedInstaller 手里——即使管理员
-  也写不进去（Errno 13）。仓库自带的 patch 脚本只做 UAC 提权，不含
-  takeown/icacls，因此对商店版会失败。
+  支持 Microsoft Store / Appx 商店版和官网安装版 Claude Desktop。
+  商店版位于 C:\Program Files\WindowsApps\Claude_*_x64__*，目录默认由
+  TrustedInstaller 管理，需要 takeown/icacls；官网安装版位于
+  %LOCALAPPDATA%\AnthropicClaude，使用用户目录权限，不需要目录接管。
+  脚本会自动判断安装渠道，并调用仓库自带的 JSON 资源与 chunk 补丁。
+  必须以管理员身份运行的仅是 WindowsApps 商店版；官网安装版不要求管理员权限。
 
-  本脚本补上这一步：先接管 resources 目录所有权，再调用仓库自带的
-  patch_windowsapps_json_only.py 与 patch_chunks_zh_cn.py。
-
-  必须以管理员身份运行。脚本会自动检测并提权。
-
-  用法（管理员 PowerShell）:
+  用法:
     .\deploy-zh-cn.ps1
-    .\deploy-zh-cn.ps1 -SkipTakeown    # 已接管过所有权时跳过
+    .\deploy-zh-cn.ps1 -SkipTakeown    # WindowsApps 已接管过所有权时跳过
     .\deploy-zh-cn.ps1 -NoKillClaude   # 不主动结束 claude 进程（不推荐）
 #>
 [CmdletBinding()]
@@ -41,34 +37,6 @@ function Say([string]$m, [string]$c = 'Gray') { Write-Host $m -ForegroundColor $
 function OK([string]$m)   { Say "[OK] $m" 'Green' }
 function Warn([string]$m) { Say "[!]  $m" 'Yellow' }
 function Fail([string]$m) { Say "[X]  $m" 'Red' }
-
-# ── 1. 管理员检查 ──────────────────────────────────────────
-$isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
-  [Security.Principal.WindowsBuiltInRole]::Administrator)
-if (-not $isAdmin) {
-    Say ''
-    Warn '检测到当前终端没有管理员权限，正在请求管理员权限...'
-    try {
-        $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"")
-        if ($SkipTakeown) { $argList += '-SkipTakeown' }
-        if ($NoKillClaude) { $argList += '-NoKillClaude' }
-        if ($AppDir) { $argList += @('-AppDir', "`"$AppDir`"") }
-        if ($Python) { $argList += @('-Python', "`"$Python`"") }
-        Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $argList -WorkingDirectory $RepoDir | Out-Null
-        exit 0
-    } catch {
-        Say ''
-        Fail '未获得管理员权限，补丁未执行。'
-        Say '请右键 PowerShell 或 Windows Terminal，选择"以管理员身份运行"，然后重新执行。'
-        Read-Host '按 Enter 退出'
-        exit 1
-    }
-}
-
-Say ''
-Say '  Claude Desktop 中文补丁 - 商店版部署引导' 'White'
-Say '  ====================================================' 'DarkGray'
-Log '=== run start (admin) ==='
 
 # ── 2. Python 定位 ─────────────────────────────────────────
 $pyExe = $null
@@ -102,32 +70,116 @@ OK "Python: $pyExe ($pyVer)"
 Log "python: $pyExe ($pyVer)"
 
 # ── 3. 定位 Claude 安装目录 ────────────────────────────────
-if (-not $AppDir) {
+function Resolve-ClaudeAppDir {
+    param([string]$Root)
+    if ([string]::IsNullOrWhiteSpace($Root)) { return $null }
+    try { $resolved = [System.IO.Path]::GetFullPath($Root.Trim()) } catch { return $null }
+
+    $candidates = @(
+        $resolved,
+        (Join-Path $resolved 'app')
+    )
+    if (Test-Path -LiteralPath $resolved -PathType Container) {
+        $candidates += @(
+            Get-ChildItem -LiteralPath $resolved -Directory -Filter 'app-*' -ErrorAction SilentlyContinue |
+                Sort-Object Name -Descending |
+                ForEach-Object { $_.FullName }
+        )
+    }
+
+    foreach ($candidate in $candidates) {
+        if (Test-Path (Join-Path $candidate 'resources\en-US.json')) {
+            return $candidate
+        }
+    }
+    return $null
+}
+
+$ExplicitAppDir = -not [string]::IsNullOrWhiteSpace($AppDir)
+if ($ExplicitAppDir) {
+    $AppDir = Resolve-ClaudeAppDir $AppDir
+} else {
     $appx = Get-AppxPackage -Name Claude -ErrorAction SilentlyContinue |
         Sort-Object Version -Descending | Select-Object -First 1
     if ($appx -and $appx.InstallLocation) {
-        $AppDir = Join-Path $appx.InstallLocation 'app'
-        OK "检测到商店版 Claude: $($appx.PackageFullName)"
+        $AppDir = Resolve-ClaudeAppDir (Join-Path $appx.InstallLocation 'app')
+        if ($AppDir) {
+            OK "检测到商店版 Claude: $($appx.PackageFullName)"
+        }
+    }
+
+    if (-not $AppDir) {
+        $base = 'C:\Program Files\WindowsApps'
+        $dirs = Get-ChildItem $base -Directory -Filter 'Claude_*_x64__*' -ErrorAction SilentlyContinue |
+                Sort-Object Name -Descending
+        foreach ($d in $dirs) {
+            $candidate = Resolve-ClaudeAppDir $d.FullName
+            if ($candidate) { $AppDir = $candidate; break }
+        }
+    }
+
+    if (-not $AppDir) {
+        $webRoot = Join-Path $env:LOCALAPPDATA 'AnthropicClaude'
+        $AppDir = Resolve-ClaudeAppDir $webRoot
     }
 }
-if (-not $AppDir -or -not (Test-Path (Join-Path $AppDir 'resources\en-US.json'))) {
-    $base = 'C:\Program Files\WindowsApps'
-    $dirs = Get-ChildItem $base -Directory -Filter 'Claude_*_x64__*' -ErrorAction SilentlyContinue |
-            Sort-Object Name -Descending
-    foreach ($d in $dirs) {
-        $app = Join-Path $d.FullName 'app'
-        if (Test-Path (Join-Path $app 'resources\en-US.json')) { $AppDir = $app; break }
-    }
-}
-if (-not $AppDir -or -not (Test-Path $AppDir)) {
-    Fail '未检测到商店版 Claude Desktop 安装目录。'
-    Say '请通过 -AppDir 参数显式指定，例如:'
-    Say '  C:\Program Files\WindowsApps\Claude_1.37937.1.0_x64__pzs8sxrjxfjjc\app'
+
+if (-not $AppDir) {
+    Fail '未检测到 Claude Desktop 安装目录。'
+    Say '支持 WindowsApps 商店版和官网安装版（%LOCALAPPDATA%\AnthropicClaude）。'
+    Say '也可以通过 -AppDir 参数显式指定 Claude app 目录或安装根目录。'
     Log 'abort: claude app dir not found'
     exit 1
 }
 Say "安装路径: $AppDir"
 Log "app-dir: $AppDir"
+
+function Test-WindowsAppsAppDir {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    try {
+        $candidate = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+        $programFiles = if ($env:ProgramFiles) { $env:ProgramFiles } else { 'C:\Program Files' }
+        $windowsApps = [System.IO.Path]::GetFullPath((Join-Path $programFiles 'WindowsApps')).TrimEnd('\')
+        return $candidate.Equals($windowsApps, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $candidate.StartsWith($windowsApps + '\', [System.StringComparison]::OrdinalIgnoreCase)
+    } catch {
+        return $false
+    }
+}
+$NeedsTakeown = Test-WindowsAppsAppDir $AppDir
+
+$InstallKindLabel = if ($NeedsTakeown) { 'WindowsApps 商店版' } else { '官网安装版' }
+# ── 2. 管理员检查（仅 WindowsApps 商店版需要）──────────────
+$isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+  [Security.Principal.WindowsBuiltInRole]::Administrator)
+if ($NeedsTakeown -and -not $isAdmin) {
+    Say ''
+    Warn '检测到 WindowsApps 商店版需要管理员权限，正在请求管理员权限...'
+    try {
+        $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $PSCommandPath + '"'))
+        if ($SkipTakeown) { $argList += '-SkipTakeown' }
+        if ($NoKillClaude) { $argList += '-NoKillClaude' }
+        if ($AppDir) { $argList += @('-AppDir', ('"' + $AppDir + '"')) }
+        if ($Python) { $argList += @('-Python', ('"' + $Python + '"')) }
+        Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $argList -WorkingDirectory $RepoDir | Out-Null
+        exit 0
+    } catch {
+        Say ''
+        Fail '未获得管理员权限，补丁未执行。'
+        Say '请右键 PowerShell 或 Windows Terminal，选择"以管理员身份运行"，然后重新执行。'
+        Read-Host '按 Enter 退出'
+        exit 1
+    }
+}
+
+Say ''
+Say ("  Claude Desktop 中文补丁 - " + $InstallKindLabel) 'White'
+Say '  ====================================================' 'DarkGray'
+Log '=== run start ==='
+Log ("install-kind: " + $InstallKindLabel)
+Log "app-dir: $AppDir"
+
 $ResourcesDir = Join-Path $AppDir 'resources'
 
 # ── 4. 关闭 Claude ──────────────────────────────────────────
@@ -146,7 +198,7 @@ if (-not $NoKillClaude) {
 }
 
 # ── 5. 接管 WindowsApps 目录所有权（takeown + icacls）──────
-if (-not $SkipTakeown) {
+if ($NeedsTakeown -and -not $SkipTakeown) {
     Say ''
     Say '接管 resources 目录所有权（takeown + icacls）...'
     Log 'takeown+icacls start'
@@ -185,7 +237,12 @@ if (-not $SkipTakeown) {
     }
 } else {
     Say ''
-    Say '跳过 takeown/icacls（-SkipTakeown）' 'DarkGray'
+    if ($NeedsTakeown) {
+        Say '跳过 takeown/icacls（-SkipTakeown）' 'DarkGray'
+    } else {
+        Say '官网安装版位于用户目录，跳过 takeown/icacls' 'DarkGray'
+        Log 'takeown skipped: user installation'
+    }
 }
 
 # ── 6. 运行 JSON 资源 patch ─────────────────────────────────
